@@ -2,11 +2,77 @@ import os,secrets,requests
 from flask import Flask,request,session,redirect,render_template,abort,flash
 app=Flask(__name__); app.secret_key=os.environ.get('SECRET_KEY',secrets.token_hex(32)); app.config.update(SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE='Lax',SESSION_COOKIE_SECURE=os.environ.get('RENDER')=='true')
 URL=os.environ.get('SUPABASE_URL','').rstrip('/'); KEY=os.environ.get('SUPABASE_KEY','')
+class SessionExpired(Exception):
+ pass
+
+def save_session(result):
+ session['token'] = result['access_token']
+ if result.get('refresh_token'):
+  session['refresh_token'] = result['refresh_token']
+ if result.get('user'):
+  session['uid'] = result['user']['id']
+
+def refresh_session():
+ token = session.get('refresh_token')
+ if not token:
+  raise SessionExpired()
+ r = requests.post(
+  URL + '/auth/v1/token?grant_type=refresh_token',
+  json={'refresh_token': token},
+  headers={'apikey': KEY},
+  timeout=15
+ )
+ if r.status_code in (400, 401, 403):
+  raise SessionExpired()
+ if not r.ok:
+  raise ValueError('Authentication service unavailable. Try again.')
+ result = r.json()
+ if not result.get('access_token'):
+  raise SessionExpired()
+ save_session(result)
+
 def api(path,method='GET',data=None,auth=True):
- if not URL or not KEY: raise ValueError('Configure Supabase environment variables first.')
- r=requests.request(method,URL+path,json=data,headers={'apikey':KEY,'Authorization':'Bearer '+(session.get('token',KEY) if auth else KEY),'Prefer':'return=representation'},timeout=15)
- if not r.ok: raise ValueError(r.json().get('message',r.json().get('msg','Request failed')))
+ if not URL or not KEY:
+  raise ValueError('Configure Supabase environment variables first.')
+
+ def send():
+  headers = {
+   'apikey': KEY,
+   'Prefer': 'return=representation'
+  }
+  if auth:
+   if not session.get('token'):
+    raise SessionExpired()
+   headers['Authorization'] = 'Bearer ' + session['token']
+  return requests.request(
+   method, URL + path, json=data,
+   headers=headers, timeout=15
+  )
+
+ r = send()
+
+ if auth and r.status_code == 401:
+  refresh_session()
+  r = send()
+  if r.status_code == 401:
+   raise SessionExpired()
+
+ if not r.ok:
+  try:
+   error = r.json()
+   message = error.get('message') or error.get('msg') or error.get('error_description') or 'Request failed'
+  except ValueError:
+   message = 'Service unavailable. Try again.'
+  raise ValueError(message)
+
  return r.json() if r.content else None
+
+@app.errorhandler(SessionExpired)
+def expired_session(e):
+ session.clear()
+ flash('Your session expired. Please sign in again.')
+ return redirect('/login')
+
 @app.before_request
 def csrf():
  if 'csrf' not in session: session['csrf']=secrets.token_hex(24)
@@ -23,7 +89,7 @@ def login():
   data={'email':request.form['email'],'password':request.form['password']}; signup=request.form.get('action')=='signup'
   result=api('/auth/v1/signup' if signup else '/auth/v1/token?grant_type=password','POST',data,False)
   if not result.get('access_token'): flash('Check your email to confirm registration, then sign in.'); return redirect('/login')
-  session['token']=result['access_token']; session['uid']=result['user']['id']; return redirect('/')
+  session.clear(); save_session(result); return redirect('/')
  return render_template('index.html',login=True)
 @app.post('/logout')
 def logout(): session.clear(); return redirect('/login')
